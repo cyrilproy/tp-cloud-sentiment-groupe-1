@@ -1,0 +1,15 @@
+.git
+.venv
+__pycache__
+*.pyc
+*.db
+.env
+.env.*
+.secrets
+tests
+training
+docs
+output
+k8s
+monitoring
+.github
