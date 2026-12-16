@@ -1,0 +1,130 @@
+# Valeurs Helm pour l'agent Grafana Alloy (étape 4)
+# Aucun identifiant ici : l'URL, l'utilisateur et le jeton viennent du Secret "grafana-cloud".
+#
+# Installation :
+#   helm repo add grafana https://grafana.github.io/helm-charts
+#   helm repo update
+#   helm install alloy grafana/alloy -n monitoring --create-namespace -f observability/alloy-values.yaml
+
+controller:
+  type: deployment
+  replicas: 1
+
+alloy:
+  extraEnv:
+    - name: GRAFANA_PROM_URL
+      valueFrom:
+        secretKeyRef:
+          name: grafana-cloud
+          key: url
+    - name: GRAFANA_PROM_USER
+      valueFrom:
+        secretKeyRef:
+          name: grafana-cloud
+          key: user
+    - name: GRAFANA_PROM_TOKEN
+      valueFrom:
+        secretKeyRef:
+          name: grafana-cloud
+          key: token
+
+  configMap:
+    create: true
+    content: |-
+      // ---------- 1. Métriques de l'API (/metrics) ----------
+      discovery.kubernetes "pods" {
+        role = "pod"
+        namespaces {
+          names = ["sentiment"]
+        }
+      }
+
+      discovery.relabel "api" {
+        targets = discovery.kubernetes.pods.targets
+
+        // On ne garde que les pods de l'API, sur le port nommé "http"
+        rule {
+          source_labels = ["__meta_kubernetes_pod_label_app"]
+          regex         = "api"
+          action        = "keep"
+        }
+        rule {
+          source_labels = ["__meta_kubernetes_pod_container_port_name"]
+          regex         = "http"
+          action        = "keep"
+        }
+        rule {
+          source_labels = ["__meta_kubernetes_pod_name"]
+          target_label  = "pod"
+        }
+        rule {
+          source_labels = ["__meta_kubernetes_namespace"]
+          target_label  = "namespace"
+        }
+      }
+
+      prometheus.scrape "api" {
+        targets         = discovery.relabel.api.output
+        job_name        = "api"
+        metrics_path    = "/metrics"
+        scrape_interval = "15s"
+        forward_to      = [prometheus.remote_write.grafana.receiver]
+      }
+
+      // ---------- 2. CPU et mémoire des pods (cAdvisor, via l'API server) ----------
+      discovery.kubernetes "nodes" {
+        role = "node"
+      }
+
+      discovery.relabel "cadvisor" {
+        targets = discovery.kubernetes.nodes.targets
+
+        rule {
+          replacement  = "kubernetes.default.svc:443"
+          target_label = "__address__"
+        }
+        rule {
+          source_labels = ["__meta_kubernetes_node_name"]
+          regex         = "(.+)"
+          replacement   = "/api/v1/nodes/$1/proxy/metrics/cadvisor"
+          target_label  = "__metrics_path__"
+        }
+      }
+
+      prometheus.scrape "cadvisor" {
+        targets           = discovery.relabel.cadvisor.output
+        job_name          = "cadvisor"
+        scheme            = "https"
+        bearer_token_file = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+        scrape_interval   = "30s"
+        tls_config {
+          ca_file = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+        }
+        forward_to = [prometheus.relabel.cadvisor.receiver]
+      }
+
+      // On ne garde que ce qui sert au dashboard, et seulement le namespace du projet
+      prometheus.relabel "cadvisor" {
+        rule {
+          source_labels = ["__name__"]
+          regex         = "container_cpu_usage_seconds_total|container_memory_working_set_bytes"
+          action        = "keep"
+        }
+        rule {
+          source_labels = ["namespace"]
+          regex         = "sentiment"
+          action        = "keep"
+        }
+        forward_to = [prometheus.remote_write.grafana.receiver]
+      }
+
+      // ---------- 3. Envoi vers Grafana Cloud ----------
+      prometheus.remote_write "grafana" {
+        endpoint {
+          url = sys.env("GRAFANA_PROM_URL")
+          basic_auth {
+            username = sys.env("GRAFANA_PROM_USER")
+            password = sys.env("GRAFANA_PROM_TOKEN")
+          }
+        }
+      }
